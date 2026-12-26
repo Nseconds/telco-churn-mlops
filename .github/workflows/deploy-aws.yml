@@ -1,0 +1,82 @@
+name: Deploy to AWS Lambda
+
+# Builds the churn API container, pushes it to Amazon ECR and runs it on AWS Lambda (Mumbai, ap-south-1)
+# behind a public Lambda Function URL. GitHub signs in to AWS with OIDC: a short-lived role, no access keys.
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths: ["src/**", "artifacts/**", "Dockerfile", ".github/workflows/deploy-aws.yml"]
+
+permissions:
+  id-token: write
+  contents: read
+
+env:
+  AWS_REGION: ap-south-1
+  ACCOUNT_ID: "233467907874"
+  ECR_REPO: telco-churn-api
+  FUNCTION: telco-churn-api
+
+jobs:
+  deploy:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: arn:aws:iam::${{ env.ACCOUNT_ID }}:role/github-deploy-churn
+          aws-region: ${{ env.AWS_REGION }}
+
+      - id: ecr
+        uses: aws-actions/amazon-ecr-login@v2
+
+      - name: Pull base images (retry on registry rate limits)
+        run: |
+          for img in python:3.12-slim public.ecr.aws/awsguru/aws-lambda-adapter:0.9.1; do
+            for i in 1 2 3 4 5; do docker pull -q "$img" && break; sleep $((i*10)); done
+          done
+      - name: Build and push image
+        id: img
+        run: |
+          IMAGE=${{ steps.ecr.outputs.registry }}/${ECR_REPO}:${GITHUB_SHA::12}
+          docker build --provenance=false -t "$IMAGE" .
+          docker push "$IMAGE"
+          echo "image=$IMAGE" >> "$GITHUB_OUTPUT"
+
+      - name: Create or update the Lambda function
+        run: |
+          ENVV="Variables={MODEL=lr}"
+          if aws lambda get-function --function-name "$FUNCTION" >/dev/null 2>&1; then
+            aws lambda update-function-code --function-name "$FUNCTION" --image-uri "${{ steps.img.outputs.image }}" >/dev/null
+            aws lambda wait function-updated --function-name "$FUNCTION"
+            aws lambda update-function-configuration --function-name "$FUNCTION" --environment "$ENVV" >/dev/null
+          else
+            aws lambda create-function --function-name "$FUNCTION" --package-type Image \
+              --code ImageUri="${{ steps.img.outputs.image }}" \
+              --role "arn:aws:iam::${ACCOUNT_ID}:role/churn-lambda-exec" \
+              --memory-size 1024 --timeout 60 --architectures x86_64 --environment "$ENVV" >/dev/null
+            aws lambda wait function-active --function-name "$FUNCTION"
+          fi
+          aws lambda wait function-updated --function-name "$FUNCTION"
+
+      - name: Public Function URL
+        id: url
+        run: |
+          if ! aws lambda get-function-url-config --function-name "$FUNCTION" >/dev/null 2>&1; then
+            aws lambda create-function-url-config --function-name "$FUNCTION" --auth-type NONE \
+              --cors 'AllowOrigins=["*"],AllowMethods=["GET","POST"],AllowHeaders=["content-type"]' >/dev/null
+            aws lambda add-permission --function-name "$FUNCTION" --statement-id public-url \
+              --action lambda:InvokeFunctionUrl --principal "*" --function-url-auth-type NONE >/dev/null
+            aws lambda add-permission --function-name "$FUNCTION" --statement-id public-invoke \
+              --action lambda:InvokeFunction --principal "*" --invoked-via-function-url >/dev/null || true
+          fi
+          URL=$(aws lambda get-function-url-config --function-name "$FUNCTION" --query FunctionUrl --output text)
+          echo "url=$URL" >> "$GITHUB_OUTPUT"
+          echo "### Live: $URL" >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Smoke test
+        run: |
+          for i in $(seq 1 10); do curl -fs "${{ steps.url.outputs.url }}health" && break; sleep 3; done
+          curl -fs "${{ steps.url.outputs.url }}health" | grep -q '"ok":true'

@@ -1,0 +1,47 @@
+name: CI (train, test, build)
+
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  train-and-test:
+    runs-on: ubuntu-latest
+    env:
+      MLFLOW_DISABLE_TELEMETRY: "true"
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - run: pip install -r requirements-train.txt
+      - name: Retrain from scratch (fails if test ROC-AUC < 0.80)
+        run: cd src && python -m churn.train
+      - run: python -m pytest -q tests
+      - uses: actions/upload-artifact@v4
+        with:
+          name: model
+          path: artifacts/
+
+  docker:
+    needs: train-and-test
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Pull base images (retry on registry rate limits)
+        run: |
+          for img in python:3.12-slim public.ecr.aws/awsguru/aws-lambda-adapter:0.9.1; do
+            for i in 1 2 3 4 5; do docker pull -q "$img" && break; sleep $((i*10)); done
+          done
+      - run: docker build -t churn-api .
+      - name: Run the container and call the API
+        run: |
+          docker run -d --name api -p 8080:8080 churn-api
+          for i in $(seq 1 30); do curl -fs localhost:8080/health && break; sleep 1; done
+          curl -fs -X POST localhost:8080/predict -H 'content-type: application/json' \
+            -d '{"tenure":1,"MonthlyCharges":95,"Contract":"Month-to-month"}' | tee out.json
+          python3 -c "import json;d=json.load(open('out.json'));assert d['risk']=='high',d"
